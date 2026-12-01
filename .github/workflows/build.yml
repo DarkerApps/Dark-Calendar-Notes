@@ -224,6 +224,10 @@ jobs:
           cat > offline-app/app/src/main/res/values/strings.xml << 'EOF'
           <resources>
             <string name="app_name">Nox Notes</string>
+            <string name="shortcut_export">Export</string>
+            <string name="shortcut_export_long">Export notes backup</string>
+            <string name="shortcut_import">Import</string>
+            <string name="shortcut_import_long">Import notes backup</string>
           </resources>
           EOF
 
@@ -244,6 +248,34 @@ jobs:
           </network-security-config>
           EOF
 
+          cat > offline-app/app/src/main/res/xml/shortcuts.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+            <shortcut
+              android:shortcutId="export_notes"
+              android:enabled="true"
+              android:icon="@drawable/ic_launcher"
+              android:shortcutShortLabel="@string/shortcut_export"
+              android:shortcutLongLabel="@string/shortcut_export_long">
+              <intent
+                android:action="com.priyamrai.noxnotes.EXPORT"
+                android:targetPackage="com.priyamrai.noxnotes"
+                android:targetClass="com.priyamrai.noxnotes.MainActivity" />
+            </shortcut>
+            <shortcut
+              android:shortcutId="import_notes"
+              android:enabled="true"
+              android:icon="@drawable/ic_launcher"
+              android:shortcutShortLabel="@string/shortcut_import"
+              android:shortcutLongLabel="@string/shortcut_import_long">
+              <intent
+                android:action="com.priyamrai.noxnotes.IMPORT"
+                android:targetPackage="com.priyamrai.noxnotes"
+                android:targetClass="com.priyamrai.noxnotes.MainActivity" />
+            </shortcut>
+          </shortcuts>
+          EOF
+
           cat > offline-app/app/src/main/AndroidManifest.xml << 'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -257,12 +289,16 @@ jobs:
               <activity
                 android:name=".MainActivity"
                 android:exported="true"
+                android:launchMode="singleTask"
                 android:windowSoftInputMode="adjustResize"
                 android:configChanges="orientation|screenSize|keyboardHidden">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN" />
                   <category android:name="android.intent.category.LAUNCHER" />
                 </intent-filter>
+                <meta-data
+                  android:name="android.app.shortcuts"
+                  android:resource="@xml/shortcuts" />
               </activity>
             </application>
           </manifest>
@@ -271,25 +307,268 @@ jobs:
           cat > offline-app/app/src/main/java/com/priyamrai/noxnotes/MainActivity.java << 'EOF'
           package com.priyamrai.noxnotes;
 
+          import android.content.DialogInterface;
+          import android.content.Intent;
           import android.graphics.Color;
           import android.net.Uri;
           import android.os.Bundle;
           import android.view.ViewGroup;
+          import android.webkit.ValueCallback;
           import android.webkit.WebChromeClient;
           import android.webkit.WebResourceRequest;
           import android.webkit.WebResourceResponse;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
+          import android.widget.Toast;
+          import androidx.appcompat.app.AlertDialog;
           import androidx.appcompat.app.AppCompatActivity;
           import androidx.webkit.WebViewAssetLoader;
           import androidx.webkit.WebViewClientCompat;
           import java.io.ByteArrayInputStream;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
           import java.util.HashMap;
+          import java.util.Iterator;
+          import java.util.Locale;
+          import org.json.JSONObject;
+          import org.json.JSONTokener;
 
           public class MainActivity extends AppCompatActivity {
             private static final String HOST = "appassets.androidplatform.net";
             private static final String BASE = "https://" + HOST;
+            private static final String STORAGE_KEY = "dark-notes:v1";
+            private static final String ACTION_EXPORT = "com.priyamrai.noxnotes.EXPORT";
+            private static final String ACTION_IMPORT = "com.priyamrai.noxnotes.IMPORT";
+            private static final int REQ_EXPORT = 1001;
+            private static final int REQ_IMPORT = 1002;
+
             private WebView webView;
+            private boolean pageLoaded = false;
+            private String pendingAction = null;
+            private String exportJson = null;
+
+            private interface Callback {
+              void done(String json);
+            }
+
+            private void toast(String message) {
+              Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            }
+
+            private static JSONObject parseObject(String json) {
+              try {
+                return new JSONObject(json);
+              } catch (Exception e) {
+                return new JSONObject();
+              }
+            }
+
+            private void readNotes(final Callback cb) {
+              webView.evaluateJavascript(
+                  "(function(){try{return window.localStorage.getItem('" + STORAGE_KEY + "')||'{}';}catch(e){return '{}';}})()",
+                  new ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String v) {
+                      String json = "{}";
+                      try {
+                        Object o = new JSONTokener(v).nextValue();
+                        if (o instanceof String) json = (String) o;
+                      } catch (Exception e) {
+                        json = "{}";
+                      }
+                      cb.done(json);
+                    }
+                  });
+            }
+
+            private void writeNotes(JSONObject notes, final int importedCount) {
+              String js = "(function(){try{window.localStorage.setItem('" + STORAGE_KEY + "',"
+                  + JSONObject.quote(notes.toString()) + ");return 'ok';}catch(e){return 'err';}})()";
+              webView.evaluateJavascript(js, new ValueCallback<String>() {
+                @Override
+                public void onReceiveValue(String v) {
+                  if ("\"ok\"".equals(v)) {
+                    toast("Imported " + importedCount + " notes");
+                    webView.loadUrl(BASE + "/");
+                  } else {
+                    toast("Import failed");
+                  }
+                }
+              });
+            }
+
+            private String readUri(Uri uri) throws Exception {
+              InputStream is = getContentResolver().openInputStream(uri);
+              ByteArrayOutputStream bos = new ByteArrayOutputStream();
+              byte[] buf = new byte[8192];
+              int n;
+              int total = 0;
+              while ((n = is.read(buf)) > 0) {
+                total += n;
+                if (total > 5 * 1024 * 1024) throw new Exception("file too large");
+                bos.write(buf, 0, n);
+              }
+              is.close();
+              return bos.toString("UTF-8");
+            }
+
+            private JSONObject parseBackup(Uri uri) throws Exception {
+              String text = readUri(uri).trim();
+              if (text.startsWith("\uFEFF")) text = text.substring(1);
+              JSONObject root = new JSONObject(text);
+              JSONObject src = root.optJSONObject("notes");
+              if (src == null) src = root;
+              JSONObject clean = new JSONObject();
+              Iterator<String> it = src.keys();
+              while (it.hasNext()) {
+                String k = it.next();
+                Object v = src.get(k);
+                if (v instanceof String) clean.put(k, v);
+              }
+              return clean;
+            }
+
+            private void handleIntent(Intent intent) {
+              if (intent == null) return;
+              String a = intent.getAction();
+              if (ACTION_EXPORT.equals(a) || ACTION_IMPORT.equals(a)) {
+                pendingAction = a;
+                intent.setAction(null);
+                if (pageLoaded) runPending();
+              }
+            }
+
+            private void runPending() {
+              String a = pendingAction;
+              pendingAction = null;
+              if (ACTION_EXPORT.equals(a)) startExport();
+              else if (ACTION_IMPORT.equals(a)) startImport();
+            }
+
+            private void startExport() {
+              readNotes(new Callback() {
+                @Override
+                public void done(String json) {
+                  JSONObject notes = parseObject(json);
+                  if (notes.length() == 0) {
+                    toast("No notes to export");
+                    return;
+                  }
+                  try {
+                    JSONObject wrap = new JSONObject();
+                    wrap.put("app", "nox-notes");
+                    wrap.put("version", 1);
+                    wrap.put("exportedAt", new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(new Date()));
+                    wrap.put("notes", notes);
+                    exportJson = wrap.toString(2);
+                  } catch (Exception e) {
+                    toast("Export failed");
+                    return;
+                  }
+                  Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("application/json");
+                  i.putExtra(Intent.EXTRA_TITLE,
+                      "nox-notes-backup-" + new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date()) + ".json");
+                  startActivityForResult(i, REQ_EXPORT);
+                }
+              });
+            }
+
+            private void startImport() {
+              Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+              i.addCategory(Intent.CATEGORY_OPENABLE);
+              i.setType("*/*");
+              startActivityForResult(i, REQ_IMPORT);
+            }
+
+            private void confirmImport(Uri uri) {
+              JSONObject parsed = null;
+              try {
+                parsed = parseBackup(uri);
+              } catch (Exception e) {
+                parsed = null;
+              }
+              if (parsed == null || parsed.length() == 0) {
+                toast("No notes found in that file");
+                return;
+              }
+              final JSONObject incoming = parsed;
+              new AlertDialog.Builder(this)
+                  .setTitle("Import " + incoming.length() + " notes?")
+                  .setMessage("Merge keeps your current notes and adds the imported ones (imported wins on the same date). Replace deletes all current notes first.")
+                  .setPositiveButton("Merge", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                      applyImport(incoming, true);
+                    }
+                  })
+                  .setNegativeButton("Replace", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                      applyImport(incoming, false);
+                    }
+                  })
+                  .setNeutralButton("Cancel", null)
+                  .show();
+            }
+
+            private void applyImport(final JSONObject incoming, boolean merge) {
+              if (!merge) {
+                writeNotes(incoming, incoming.length());
+                return;
+              }
+              readNotes(new Callback() {
+                @Override
+                public void done(String json) {
+                  JSONObject current = parseObject(json);
+                  try {
+                    Iterator<String> it = incoming.keys();
+                    while (it.hasNext()) {
+                      String k = it.next();
+                      current.put(k, incoming.get(k));
+                    }
+                  } catch (Exception e) {
+                    toast("Import failed");
+                    return;
+                  }
+                  writeNotes(current, incoming.length());
+                }
+              });
+            }
+
+            @Override
+            protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+              super.onActivityResult(requestCode, resultCode, data);
+              if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                exportJson = null;
+                return;
+              }
+              Uri uri = data.getData();
+              if (requestCode == REQ_EXPORT) {
+                try {
+                  OutputStream os = getContentResolver().openOutputStream(uri, "wt");
+                  os.write(exportJson.getBytes("UTF-8"));
+                  os.close();
+                  toast("Backup saved");
+                } catch (Exception e) {
+                  toast("Could not save backup");
+                }
+                exportJson = null;
+              } else if (requestCode == REQ_IMPORT) {
+                confirmImport(uri);
+              }
+            }
+
+            @Override
+            protected void onNewIntent(Intent intent) {
+              super.onNewIntent(intent);
+              setIntent(intent);
+              handleIntent(intent);
+            }
 
             @Override
             protected void onCreate(Bundle savedInstanceState) {
@@ -328,10 +607,18 @@ jobs:
                   }
                   return assetLoader.shouldInterceptRequest(url);
                 }
+
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                  pageLoaded = true;
+                  if (pendingAction != null) runPending();
+                }
               });
 
               setContentView(webView);
               webView.loadUrl(BASE + "/");
+
+              if (savedInstanceState == null) handleIntent(getIntent());
             }
 
             @Override
